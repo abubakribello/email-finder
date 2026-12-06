@@ -55,6 +55,17 @@ Leave out `--pattern` if you don't know it. Useful options: `--max N` caps the n
 
 Never ask for the key to be pasted into the chat. Tell the person to set the environment variable themselves.
 
+**Free public evidence (automatic).** When the mail server can't confirm an address (catch-all, port 25 blocked, greylisting), `find` checks the top candidates (5 by default, `--evidence-max`) against three free sources. These need no API key and work at home and in Claude's cloud:
+- **Gravatar:** does the address have a profile picture? Only a hash of the address is sent.
+- **GitHub:** is the address a verified email of a GitHub account? Commits that merely *use* an address prove nothing, because anyone can type any address into a commit. So only addresses GitHub has linked to an account count.
+- **keys.openpgp.org:** has the owner published a PGP key and confirmed the address?
+
+A hit proves the address was in real use, but it may be old if the person has changed jobs. No hit proves nothing: most executives have none of these, so expect hits mainly for tech people. To check specific addresses directly: `python3 scripts/email_finder.py evidence --email a@x.com --email b@x.com`. Turn the step off with `--no-evidence`. Unauthenticated GitHub search allows about 10 lookups a minute, and a `GITHUB_TOKEN` environment variable raises that.
+
+Also run a web search for the exact top candidate in quotes (`"john.smith@acme.com"`). Finding it on a real page (a conference programme, a paper, a press release) is the strongest free evidence there is. The script can't do this; you can.
+
+In a Claude cloud environment on Limited network access, add these domains to the allowlist: `gravatar.com`, `api.github.com`, `keys.openpgp.org`, `cloudflare-dns.com`, `dns.google`, and `api.hunter.io` / `api.zerobounce.net` if you use them. Direct SMTP never works from Claude's cloud. Port 25 was tested and refused even on Full network access, so cloud runs need the API route for real verification.
+
 Don't probe the same domain over and over. Mail servers remember IPs that run many failed lookups and start refusing them, and then the method stops working for everyone on that network. One `find` per person is enough. If the result was `tempfail` (greylisting), wait 5–15 minutes before retrying.
 
 ## 5. Report
@@ -65,9 +76,10 @@ Turn the `confidence` field into plain language. Never present a guess as verifi
 |---|---|---|
 | `verified` | The server accepted this address and rejected a made-up one | "Verified": safe to use |
 | `catch_all_pattern` | Server accepts everything, but the pattern came from a real colleague's address | "Very likely": pattern confirmed from a real colleague's address, but the server can't confirm the mailbox exists |
+| `public_evidence` | The server couldn't confirm it, but the address was found in public use (Gravatar, linked GitHub account, PGP key) | "Found in public use": name the source and any date, and say it may be outdated if they changed jobs |
 | `catch_all_guess` | Server accepts everything, no known pattern | "Best guess only": the most common pattern, unconfirmed. Suggest finding a colleague's address (step 3) to firm it up |
 | `not_found` | Every candidate was rejected | Not found: check nicknames (Bob/Robert), a maiden or married name, or another mail domain |
-| `inconclusive` / `smtp_unreachable` | Greylisting, IP blocked, or port 25 blocked | Couldn't verify: say why and give the next step |
+| `inconclusive` / `smtp_unreachable` | Greylisting, IP blocked, or port 25 blocked, and no public evidence | Couldn't verify: say why and give the next step. If the pattern came from a real colleague's address (step 3), you can still call it "Very likely (unverified)" |
 | `no_mail_domain` | Domain has no mail servers | Find the real email domain (step 2) |
 
 Use this layout:
@@ -89,6 +101,6 @@ For a list of people, give one row per person in a table or CSV with the columns
 
 ## Files
 
-- `scripts/email_finder.py`: the tool (`mx`, `patterns`, `infer`, `find`).
-- `scripts/test_email_finder.py`: offline tests with a fake mail server: `cd scripts && python3 test_email_finder.py`
-- `references/how-verification-works.md`: the SMTP check, catch-all, greylisting and the full pattern list. Read it when a result is confusing or the user asks how it works.
+- `scripts/email_finder.py`: the tool (`mx`, `patterns`, `infer`, `find`, `evidence`).
+- `scripts/test_email_finder.py`: offline tests with a fake mail server and faked evidence sources: `cd scripts && python3 test_email_finder.py`
+- `references/how-verification-works.md`: the SMTP check, catch-all, greylisting, the evidence sources and the full pattern list. Read it when a result is confusing or the user asks how it works.

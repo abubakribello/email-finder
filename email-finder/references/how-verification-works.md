@@ -38,6 +38,26 @@ The answer for the made-up address is what makes the result meaningful:
 
 Hunter (`HUNTER_API_KEY`) and ZeroBounce (`ZEROBOUNCE_API_KEY`) run the same check from servers that are allowed to use port 25 and have a good reputation, and they do their own catch-all detection. Their answers map to `accepted`, `rejected`, `catch_all` or `unknown`. Each candidate costs a credit, so pass `--pattern` when you know it.
 
+## Where port 25 works (tested 2026-12-05)
+
+| Where it runs | Direct SMTP (port 25) | HTTPS (APIs, evidence, DNS-over-HTTPS) |
+|---|---|---|
+| Typical home broadband | Blocked | Works |
+| Claude cloud session or routine | Refused instantly, even on Full network access (587 and 465 too) | Works through the sandbox's proxy |
+| VPS with port 25 opened | Works | Works |
+
+## Free public evidence
+
+Used when the mail server can't give an answer. All three sources give a positive signal only:
+
+| Source | What a hit means | What it can't tell you |
+|---|---|---|
+| Gravatar (`gravatar.com/avatar/<sha256>?d=404`) | Someone registered a profile picture for this address | When, or whether the address still works |
+| GitHub commit search, linked commits only | The address is a verified email of a GitHub account | Whether the person still works there. Commit dates are self-reported, so future dates are ignored |
+| keys.openpgp.org (`/vks/v1/by-email/`) | The owner confirmed the address when publishing a key | Whether it is still in use |
+
+GitHub commits that use an address but aren't linked to an account are ignored. Anyone can write any address into a commit, and the live test found commits claiming to come from a well-known address with a date in 2099.
+
 ## Patterns the script tries (in order)
 
 `first.last`, `first`, `flast`, `firstlast`, `f.last`, `first_last`, `firstl`, `first.l`, `last`, `last.first`, `lastfirst`, `lastf`, `last.f`, `first-last`, `last_first`, `fl`, `f.l`

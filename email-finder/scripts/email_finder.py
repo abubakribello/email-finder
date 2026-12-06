@@ -11,6 +11,8 @@ Subcommands (all print JSON to stdout; progress goes to stderr with -v):
   patterns  List candidate addresses for a name (no network).
   infer     Work out a company's pattern from one known address + that person's name.
   find      Generate candidates and verify them (SMTP probe or a verifier API).
+            If that can't confirm an address, free public evidence is checked too.
+  evidence  Check addresses for free public evidence (Gravatar, GitHub, PGP).
 
 Verification never sends an email. The SMTP probe opens a connection to the
 company's mail server, asks "would you accept mail for <address>?" (RCPT TO)
@@ -18,6 +20,7 @@ and disconnects before any message content is sent.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -352,10 +355,136 @@ def api_check(provider, key, address):
 
 
 # --------------------------------------------------------------------------
+# Free public evidence (HTTPS only, no API keys, works where port 25 is blocked)
+# --------------------------------------------------------------------------
+# These only give a POSITIVE signal: a hit proves the address was used in
+# public at some point; no hit proves nothing. A hit can be stale (the person
+# may have left), so report the date where the source has one.
+
+def _http_get(url, headers=None, timeout=15):
+    hdrs = {"user-agent": "email-finder-skill"}
+    hdrs.update(headers or {})
+    req = urllib.request.Request(url, headers=hdrs)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
+def gravatar_check(email):
+    """Gravatar answers 404 for addresses without a profile picture when d=404.
+    Only a SHA-256 hash of the address is sent, not the address itself."""
+    h = hashlib.sha256(email.strip().lower().encode()).hexdigest()
+    status, _ = _http_get(f"https://gravatar.com/avatar/{h}?d=404&s=1")
+    if status == 200:
+        return {"found": True, "detail": "has a Gravatar profile picture",
+                "url": f"https://gravatar.com/{h}"}
+    if status == 404:
+        return {"found": False}
+    return {"found": None, "detail": f"HTTP {status}"}
+
+
+def github_check(email):
+    """Is this address linked to a GitHub account?
+
+    Anyone can type any address into a commit, so commits alone prove nothing.
+    GitHub links a commit to an account only when the address is a verified
+    email of that account, so we count only linked commits. Unauthenticated
+    search allows about 10 requests a minute; set GITHUB_TOKEN to raise that."""
+    q = urllib.parse.quote(f"author-email:{email}")
+    headers = {"accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["authorization"] = f"Bearer {token}"
+    status, body = _http_get(
+        f"https://api.github.com/search/commits?q={q}&sort=author-date&order=desc&per_page=20", headers)
+    if status in (403, 429):
+        return {"found": None, "detail": "GitHub rate limit hit (set GITHUB_TOKEN to raise it)"}
+    if status != 200:
+        return {"found": None, "detail": f"HTTP {status}"}
+    data = json.loads(body)
+    items = data.get("items") or []
+    linked = [i for i in items if (i.get("author") or {}).get("login")]
+    if not linked:
+        if items:
+            return {"found": False, "detail": "commits use this address but it is not linked to any "
+                                              "GitHub account, so they prove nothing"}
+        return {"found": False}
+    today = time.strftime("%Y-%m-%d")
+    dates = sorted(d for d in (((i.get("commit") or {}).get("author") or {}).get("date", "")[:10]
+                               for i in linked) if d and d <= today)
+    login = linked[0]["author"]["login"]
+    seen = f", latest commit dated {dates[-1]}" if dates else ""
+    return {"found": True, "login": login, "last_seen": dates[-1] if dates else None,
+            "url": f"https://github.com/{login}",
+            "detail": f"verified email of GitHub user {login}{seen}"}
+
+
+def pgp_check(email):
+    """keys.openpgp.org only publishes keys whose owner confirmed the address."""
+    status, _ = _http_get("https://keys.openpgp.org/vks/v1/by-email/" + urllib.parse.quote(email))
+    if status == 200:
+        return {"found": True, "detail": "owner-confirmed PGP key on keys.openpgp.org"}
+    if status == 404:
+        return {"found": False}
+    return {"found": None, "detail": f"HTTP {status}"}
+
+
+EVIDENCE_SOURCES = [("gravatar", gravatar_check), ("github", github_check), ("pgp", pgp_check)]
+
+
+def gather_evidence(email):
+    sources = {}
+    for name, fn in EVIDENCE_SOURCES:
+        try:
+            sources[name] = fn(email)
+        except Exception as e:  # network error: unknown, not "not found"
+            sources[name] = {"found": None, "detail": f"{type(e).__name__}: {e}"}
+    return {"email": email, "found_in": [n for n, r in sources.items() if r.get("found")],
+            "sources": sources}
+
+
+def add_evidence(report, candidates, max_check, log):
+    """For results the mail server couldn't confirm, look for public evidence."""
+    if report.get("confidence") in ("verified", "not_found", "no_mail_domain"):
+        return report
+    hits, checked = [], 0
+    for c in candidates[:max_check]:
+        ev = gather_evidence(c["email"])
+        checked += 1
+        log(f"evidence {c['email']}: {ev['found_in'] or 'none'}")
+        if ev["found_in"]:
+            hits.append({**c, **ev})
+    report["evidence_checked"] = checked
+    report["evidence"] = hits
+    if hits:
+        best = hits[0]
+        report["best"] = best["email"]
+        report["confidence"] = "public_evidence"
+        details = "; ".join(best["sources"][n]["detail"] for n in best["found_in"])
+        report["notes"].append(f"Not confirmed by the mail server, but {best['email']} was found in "
+                               f"public use: {details}. It may be outdated if the person changed jobs.")
+        if len(hits) > 1:
+            report["notes"].append("More than one candidate has public evidence: "
+                                   + ", ".join(h["email"] for h in hits))
+    return report
+
+
+# --------------------------------------------------------------------------
 # find
 # --------------------------------------------------------------------------
 
 def find(args, log):
+    report = _find_core(args, log)
+    if getattr(args, "evidence", True) and "domain" in report:
+        cands = generate_candidates(args.first, args.last, report["domain"],
+                                    report.get("pattern_hint"), args.max)
+        add_evidence(report, cands, args.evidence_max, log)
+    return report
+
+
+def _find_core(args, log):
     domain = normalize_domain(args.domain)
     only = [p.strip() for p in args.pattern.split(",")] if args.pattern else None
     bad = [p for p in (only or []) if p not in PATTERN_NAMES]
@@ -513,6 +642,13 @@ def main(argv=None):
     p.add_argument("--timeout", type=float, default=15.0, help="SMTP timeout seconds (default 15)")
     p.add_argument("--helo", default=socket.getfqdn() or "localhost", help="name sent in EHLO")
     p.add_argument("--mail-from", default="", help="envelope sender; empty = null sender <>")
+    p.add_argument("--no-evidence", dest="evidence", action="store_false",
+                   help="skip the free public-evidence check")
+    p.add_argument("--evidence-max", type=int, default=5,
+                   help="candidates to check for public evidence (default 5)")
+
+    p = sub.add_parser("evidence", help="free public evidence for specific addresses")
+    p.add_argument("--email", action="append", required=True, help="repeatable")
 
     args = ap.parse_args(argv)
     log = (lambda m: print(m, file=sys.stderr)) if args.verbose else (lambda m: None)
@@ -532,6 +668,8 @@ def main(argv=None):
             out = {"email": args.email, "domain": normalize_domain(args.email), "patterns": m,
                    "note": None if m else "No standard pattern matched. Check the name spelling, or the "
                                          "address may be a nickname/role address."}
+        elif args.cmd == "evidence":
+            out = {"results": [gather_evidence(e.strip()) for e in args.email]}
         else:
             out = find(args, log)
     except (ValueError, RuntimeError) as e:

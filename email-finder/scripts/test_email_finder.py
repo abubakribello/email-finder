@@ -2,6 +2,8 @@
 against a tiny fake mail server on localhost. Run: python3 test_email_finder.py"""
 
 import argparse
+import hashlib
+import json
 import socket
 import threading
 import unittest
@@ -54,7 +56,8 @@ class FakeSMTP(threading.Thread):
 def run_find(server, **kw):
     args = argparse.Namespace(first="John", last="Smith", domain="acme.test", pattern=None,
                               method="smtp", max=20, all=False, delay=0, timeout=5,
-                              helo="test.local", mail_from="")
+                              helo="test.local", mail_from="",
+                              evidence=False, evidence_max=5)
     for k, v in kw.items():
         setattr(args, k, v)
     real_connect = ef.smtplib.SMTP.connect
@@ -137,6 +140,97 @@ class Probe(unittest.TestCase):
         srv = FakeSMTP({}, default=(554, "5.7.1 Client host blocked using Spamhaus")); srv.start()
         r = run_find(srv)
         self.assertEqual(r["confidence"], "inconclusive")
+
+
+def closed_port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+    return port
+
+
+def fake_http(gravatar_hits=(), github_hits=(), pgp_hits=(), error=False):
+    """Stand-in for _http_get: answers like the real services would."""
+    g = {hashlib.sha256(e.encode()).hexdigest(): e for e in gravatar_hits}
+
+    def get(url, headers=None, timeout=15):
+        if error:
+            raise OSError("network down")
+        if "gravatar.com/avatar/" in url:
+            h = url.split("/avatar/")[1].split("?")[0]
+            return (200, b"img") if h in g else (404, b"")
+        if "api.github.com/search/commits" in url:
+            email = ef.urllib.parse.unquote(url.split("q=")[1].split("&")[0]).split(":", 1)[1]
+            if email in github_hits:
+                body = {"total_count": 2, "items": [
+                    {"author": None, "commit": {"author": {"date": "2099-12-31T00:00:00Z"}}},  # spoofed
+                    {"author": {"login": "jsmith-dev"}, "commit": {"author": {"date": "2025-04-01T10:00:00Z"}}}]}
+            elif email == "spoofed@acme.test":
+                body = {"total_count": 1, "items": [{"author": None, "commit": {"author": {"date": "2024-01-01"}}}]}
+            else:
+                body = {"total_count": 0, "items": []}
+            return 200, json.dumps(body).encode()
+        if "keys.openpgp.org" in url:
+            email = ef.urllib.parse.unquote(url.rsplit("/", 1)[1])
+            return (200, b"key") if email in pgp_hits else (404, b"")
+        raise AssertionError(url)
+    return get
+
+
+class Evidence(unittest.TestCase):
+    def test_catch_all_upgraded_by_gravatar(self):
+        srv = FakeSMTP({}, default=(250, "OK")); srv.start()
+        with mock.patch.object(ef, "_http_get", fake_http(gravatar_hits=["jsmith@acme.test"])):
+            r = run_find(srv, evidence=True)
+        self.assertEqual(r["confidence"], "public_evidence")
+        self.assertEqual(r["best"], "jsmith@acme.test")
+        self.assertEqual(r["evidence_checked"], 5)
+
+    def test_unreachable_upgraded_by_github(self):
+        args = argparse.Namespace(first="John", last="Smith", domain="acme.test", pattern=None,
+                                  method="smtp", max=20, all=False, delay=0, timeout=2,
+                                  helo="t", mail_from="", evidence=True, evidence_max=5)
+        port = closed_port()
+        real_connect = ef.smtplib.SMTP.connect
+        with mock.patch.object(ef, "mx_lookup", return_value=[(0, "127.0.0.1")]), \
+             mock.patch.object(ef.smtplib.SMTP, "connect",
+                               lambda self, host, p=0, source_address=None: real_connect(self, host, port)), \
+             mock.patch.object(ef, "_http_get", fake_http(github_hits=["j.smith@acme.test"])):
+            r = ef.find(args, lambda m: None)
+        self.assertEqual(r["confidence"], "public_evidence")
+        self.assertEqual(r["best"], "j.smith@acme.test")
+        self.assertIn("2025-04-01", r["notes"][-1])
+        self.assertIn("jsmith-dev", r["notes"][-1])
+        self.assertNotIn("2099", r["notes"][-1])
+
+    def test_no_hits_keeps_confidence(self):
+        srv = FakeSMTP({}, default=(250, "OK")); srv.start()
+        with mock.patch.object(ef, "_http_get", fake_http()):
+            r = run_find(srv, evidence=True)
+        self.assertEqual(r["confidence"], "catch_all_guess")
+        self.assertEqual(r["evidence"], [])
+
+    def test_network_error_is_unknown_not_missing(self):
+        with mock.patch.object(ef, "_http_get", fake_http(error=True)):
+            ev = ef.gather_evidence("a@b.test")
+        self.assertEqual(ev["found_in"], [])
+        self.assertTrue(all(v["found"] is None for v in ev["sources"].values()))
+
+    def test_verified_skips_evidence(self):
+        srv = FakeSMTP({"jsmith@acme.test": (250, "OK")}); srv.start()
+        with mock.patch.object(ef, "_http_get", side_effect=AssertionError("should not be called")):
+            r = run_find(srv, evidence=True)
+        self.assertEqual(r["confidence"], "verified")
+        self.assertNotIn("evidence", r)
+
+    def test_github_unlinked_commits_ignored(self):
+        with mock.patch.object(ef, "_http_get", fake_http()):
+            ev = ef.gather_evidence("spoofed@acme.test")
+        self.assertEqual(ev["found_in"], [])
+        self.assertIn("not linked", ev["sources"]["github"]["detail"])
+
+    def test_pgp_hit(self):
+        with mock.patch.object(ef, "_http_get", fake_http(pgp_hits=["a@b.test"])):
+            ev = ef.gather_evidence("a@b.test")
+        self.assertEqual(ev["found_in"], ["pgp"])
 
 
 if __name__ == "__main__":
